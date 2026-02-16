@@ -1,0 +1,6 @@
+google-genai
+google-auth
+requests
+functions-framework==3.*
+psycopg2-binary
+google-cloud-aiplatform
