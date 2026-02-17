@@ -4,6 +4,10 @@ from google import genai
 from google.genai import types
 from datetime import datetime
 
+# --- CONFIGURATION ---
+NBA_INJURY_PATH = "data/nba_injuries.json"
+NFL_INJURY_PATH = "data/nfl_injuries.json"
+
 # --- 1. SESSION MANAGER ---
 class SessionManager:
     def __init__(self, filename="session.json"):
@@ -55,14 +59,43 @@ class SessionManager:
 
 session = SessionManager()
 
-# --- 2. API SETUP ---
+# --- 2. DATA & API SETUP ---
 PROJECT_ID, LOCATION, MODEL_ID = "xgpicks-server", "us-central1", "gemini-2.0-flash"
 client = genai.Client(vertexai=True, project=PROJECT_ID, location=LOCATION)
 
+def check_auth():
+    """Helper to catch authentication errors early."""
+    try:
+        creds, _ = google.auth.default()
+        creds.refresh(GoogleRequest())
+        return creds
+    except Exception as e:
+        print("\n[Auth Error]: Your login session has expired.")
+        print(">> PLEASE RUN THIS COMMAND: gcloud auth application-default login")
+        print(f"Error details: {e}\n")
+        return None
+
+def get_local_injuries(team_name: str):
+    """Checks NBA file first, then NFL file for injury data."""
+    def check_file(path):
+        if not os.path.exists(path): return None
+        try:
+            with open(path, 'r') as f:
+                db = json.load(f)
+            return next((db[k] for k in db.keys() if team_name.lower() in k.lower()), None)
+        except: return None
+
+    res = check_file(NBA_INJURY_PATH)
+    if res is not None: return res
+    res = check_file(NFL_INJURY_PATH)
+    if res is not None: return res
+    return []
+
 def get_matchup_analysis(team_name: str):
     print(f"[System] 🔍 Checking Database for '{team_name}'...")
-    creds, _ = google.auth.default()
-    creds.refresh(GoogleRequest())
+    creds = check_auth()
+    if not creds: return {"error": "Auth Failed"}
+    
     try:
         r = requests.post(
             "https://get-matchup-analysis-5honwfjcaa-uc.a.run.app",
@@ -70,6 +103,13 @@ def get_matchup_analysis(team_name: str):
             headers={"Authorization": f"Bearer {creds.id_token}"}
         )
         data = r.json()
+        
+        if isinstance(data, dict):
+            home_team = data.get('home_team', 'Unknown')
+            away_team = data.get('away_team', 'Unknown')
+            data['home_injuries'] = get_local_injuries(home_team)
+            data['away_injuries'] = get_local_injuries(away_team)
+            
         print(f"[System] 📊 DB Response: {str(data)[:100]}...") 
         return data
     except Exception as e: return {"error": str(e)}
@@ -78,8 +118,9 @@ def get_board(date: str = None):
     if not date or "today" in date.lower(): date = datetime.now().strftime("%Y-%m-%d")
     print(f"[System] 🔍 Fetching Full Board for {date}...")
     
-    creds, _ = google.auth.default()
-    creds.refresh(GoogleRequest())
+    creds = check_auth()
+    if not creds: return {"error": "Auth Failed"}
+
     try:
         payload = {"date": date, "team_name": "all"}
         r = requests.post(
@@ -88,6 +129,19 @@ def get_board(date: str = None):
             headers={"Authorization": f"Bearer {creds.id_token}"}
         )
         data = r.json()
+        
+        games_list = []
+        if isinstance(data, list): games_list = data
+        elif isinstance(data, dict) and "data" in data: games_list = data["data"]
+        elif isinstance(data, dict) and "games" in data: games_list = data["games"]
+
+        for game in games_list:
+            if isinstance(game, dict):
+                h_team = game.get('home_team')
+                a_team = game.get('away_team')
+                if h_team: game['home_injuries'] = get_local_injuries(h_team)
+                if a_team: game['away_injuries'] = get_local_injuries(a_team)
+        
         print(f"[System] 📊 DB Response: {str(data)[:150]}...")
         return data
     except Exception as e: return {"error": str(e)}
@@ -152,31 +206,39 @@ def run_copilot(user_input):
             system_message = f"SYSTEM ERROR: {e}"
             print(f"[Error Debug]: {e}")
 
-    # PASS 2: HANDICAPPER (Strict Anti-Hallucination)
+    # PASS 2: HANDICAPPER (Full Schema Knowledge)
     search_config = types.GenerateContentConfig(
         tools=[types.Tool(google_search=types.GoogleSearch())],
         system_instruction=f"""
         You are the XGpicks Senior Handicapper.
         Bankroll: ${session.data['balance']}
 
-        YOUR GOLDEN RULES:
-        1. **SOURCE OF TRUTH:** The 'SYSTEM OUTPUT' is your ONLY reality.
-           - If 'SYSTEM OUTPUT' has 1 game (e.g. UT Rio Grande), you ONLY know about that 1 game.
-           - DO NOT invent "Baylor" or "Lakers" or any other game not in the input.
-           - If 'SYSTEM OUTPUT' is empty/error, say "No games found in the database."
+        YOUR BIBLE (DATABASE SCHEMA):
+        You must interpret the 'SYSTEM OUTPUT' using ONLY these definitions:
+        - `game_id`: The unique ID for the game.
+        - `league`: The Sport (e.g. NBA, NCAAB).
+        - `home_team` / `away_team`: The teams playing.
+        - `spread`: The VEGAS line (The "Official" spread).
+        - `consensus_spread`: The MODEL projection (What we think will happen).
+        - `predicted_spread`: **THE RECOMMENDATION** (The final bet to place).
+        - `confidence`: Our confidence level.
         
-        2. **NO RAW JSON DUMPS:** Never output a code block of JSON as your main answer. Speak in natural English.
+        THE MATH (HOW TO FIND THE EDGE):
+        - **Edge Calculation**: `abs(consensus_spread - spread)`
+        - Example: If `consensus_spread` is -10.0 and `spread` (Vegas) is -6.5, the Edge is 3.5 points.
 
-        3. **THE ALGORITHM:**
-           - Look for 'consensus_spread' and 'spread' in the SYSTEM OUTPUT.
-           - Calculate Edge = abs(consensus_spread - spread).
-           - Find the game with the biggest Edge.
-           - Use Google Search to check that *specific* game for injuries/news.
-
-        4. **FINAL OUTPUT:**
-           - State the Best Bet clearly (Team, Spread, Edge).
-           - Provide your reasoning.
-           - End with: BET_SLIP={{"team": "...", "line": ..., ...}}
+        YOUR WORKFLOW:
+        1. **IDENTIFY**: Find the `predicted_spread` in the JSON. This is the bet.
+        2. **VERIFY**: Check the Edge using `consensus_spread` vs `spread`.
+        3. **CONTEXTUALIZE**: 
+           - Search Google for "[Team A] vs [Team B] betting trends".
+           - Use Local Injury data (if present in JSON).
+        4. **REPORT**:
+           - "The model recommends [predicted_spread]..."
+           - "This is a [confidence] pick with a [Edge] point edge over Vegas."
+           - "Search indicates..."
+        5. **FINISH**:
+           - End with: BET_SLIP={{"team": "ExtractedFromPredictedSpread", "line": "...", ...}}
         """
     )
     
@@ -193,7 +255,7 @@ def run_copilot(user_input):
 
 # --- 4. LOOP ---
 print("---------------------------------------------------------")
-print(f"🤖 XGpicks Co-pilot: REALITY CHECK MODE")
+print(f"🤖 XGpicks Co-pilot: SCHEMA MODE (v2.0)")
 print("---------------------------------------------------------")
 
 while True:
